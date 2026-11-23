@@ -1,4 +1,4 @@
-/* Service worker · ot-ia-v50
+/* Service worker · ot-ia-v52
 
    Abrir la app: primero la copia guardada, al instante, y la red se consulta en
    segundo plano para la siguiente vez. Antes era al revés —red primero— y con
@@ -18,8 +18,10 @@
    v47 (Rev.46): candado contra un Apps Script anterior que no distingue formularios.
    v48 (Rev.47): órdenes "por confirmar" en lugar de regresar a borradores; correo en renta.
    v49 (Rev.48): validación estricta de correo; 504 de Jotform se confirman antes de darse por fallidos.
-   v50 (Rev.49): monto de la renta con número y letra: $ 750.00 (Setecientos cincuenta pesos 00/100 M.N.). */
-const CACHE = 'ot-ia-v50';
+   v50 (Rev.49): monto de la renta con número y letra: $ 750.00 (Setecientos cincuenta pesos 00/100 M.N.).
+   v51 (Rev.50): Safari/iPhone: si no deja guardar fotos como Blob, se guardan como texto.
+   v52 (Rev.51): botón fijo "Actualizar a la última versión" en Ajustes. */
+const CACHE = 'ot-ia-v52';
 const BASE = self.registration.scope;
 const PROPIOS = ['index.html', 'manifest.json', 'icon-192.png', 'icon-512.png'];
 

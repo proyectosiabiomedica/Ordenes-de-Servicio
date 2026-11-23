@@ -26,7 +26,60 @@ const Store = (() => {
     });
   }
   let aceptaBlob = false;
+  /* Safari en iPhone a veces rechaza guardar una foto (Blob) con "Error preparing
+     Blob/File data to be stored in object store", aunque la prueba de arriba pase:
+     pasa sobre todo al volver a guardar un borrador cuyas fotos se leyeron de la
+     misma base de datos. Rev.50: si ocurre, el registro se guarda de nuevo con las
+     fotos como texto (dataUrl) y el teléfono queda marcado para no volver a usar
+     Blob. La marca vive en localStorage para que sobreviva al cerrar la app. */
+  const MARCA_SIN_BLOB = "ot_ia_sin_blob";
+  const esBlob = x => typeof Blob !== "undefined" && x instanceof Blob;
+  const tieneBlob = x => {
+    if (esBlob(x)) return true;
+    if (Array.isArray(x)) return x.some(tieneBlob);
+    if (x && typeof x === "object") return Object.keys(x).some(k => tieneBlob(x[k]));
+    return false;
+  };
+  const leerComoTexto = b => new Promise((res, rej) => {
+    const r = new FileReader(); r.onload = () => res(r.result); r.onerror = () => rej(r.error); r.readAsDataURL(b);
+  });
+  // Copia del objeto con cada { blob } convertido a { dataUrl }. Una foto cuyo
+  // archivo ya no se puede leer se quita (se cuenta en perdidas) en lugar de
+  // impedir que se guarde todo el borrador.
+  async function sinBlobs(x, cuenta) {
+    if (Array.isArray(x)) {
+      const out = [];
+      for (const it of x) { const v = await sinBlobs(it, cuenta); if (v !== undefined) out.push(v); }
+      return out;
+    }
+    if (esBlob(x)) return undefined;
+    if (!x || typeof x !== "object") return x;
+    if (esBlob(x.blob)) {
+      try {
+        const { blob, ...resto } = x;
+        return { ...resto, dataUrl: await leerComoTexto(blob) };
+      } catch (e) { cuenta.perdidas++; return undefined; }
+    }
+    const out = {};
+    for (const k of Object.keys(x)) { const v = await sinBlobs(x[k], cuenta); if (v !== undefined) out[k] = v; }
+    return out;
+  }
+  function marcarSinBlob() {
+    aceptaBlob = false;
+    try { localStorage.setItem(MARCA_SIN_BLOB, "1"); } catch (e) {}
+  }
+  function idbPut(s, obj) {
+    return new Promise((res, rej) => {
+      const t = db.transaction(s, "readwrite");
+      const r = t.objectStore(s).put(obj);
+      t.oncomplete = () => res(obj);
+      // En Safari el error a veces llega solo a la transacción y no a la petición
+      t.onabort = () => rej(t.error || r.error || new Error("No se pudo guardar"));
+      t.onerror = () => rej(t.error || r.error || new Error("No se pudo guardar"));
+    });
+  }
   async function probarBlob() {
+    try { if (localStorage.getItem(MARCA_SIN_BLOB) === "1") { aceptaBlob = false; return; } } catch (e) {}
     // Algunos Safari viejos aceptan IndexedDB pero no guardan Blob: se prueba una vez
     try {
       await new Promise((res, rej) => {
@@ -58,8 +111,25 @@ const Store = (() => {
 
   return {
     init, get modo() { return modo; }, get aceptaBlob() { return aceptaBlob; },
+    alAvisar: null,
     async put(s, obj) {
-      if (modo === "indexeddb") return new Promise((res, rej) => { const r = tx(s, "readwrite").put(obj); r.onsuccess = () => res(obj); r.onerror = () => rej(r.error); });
+      if (modo === "indexeddb") {
+        const conBlob = tieneBlob(obj);
+        if (!conBlob) return idbPut(s, obj);
+        if (aceptaBlob) {
+          try { return await idbPut(s, obj); }
+          catch (e) { marcarSinBlob(); }              // Safari: se reintenta como texto
+        }
+        const cuenta = { perdidas: 0 };
+        const plano = await sinBlobs(obj, cuenta);
+        await idbPut(s, plano);
+        if (cuenta.perdidas && this.alAvisar) {
+          this.alAvisar(cuenta.perdidas === 1
+            ? "Una foto no se pudo recuperar en este teléfono. Vuelva a tomarla antes de enviar."
+            : cuenta.perdidas + " fotos no se pudieron recuperar en este teléfono. Vuelva a tomarlas antes de enviar.");
+        }
+        return plano;
+      }
       if (modo === "localstorage") { localStorage.setItem(lsKey(s, obj.id), JSON.stringify(obj)); return obj; }
       mem[s][obj.id] = obj; return obj;
     },
@@ -1833,8 +1903,73 @@ function Chat({ ingeniero, sesion, esCoordinador, hilos, cargarHilos, cargando, 
   </main>;
 }
 
+/* Actualizar a la última versión (Rev.51), desde el botón fijo de Ajustes.
+   El service worker abre siempre la copia guardada y actualiza en segundo plano,
+   así que "cerrar y volver a abrir" a veces no basta, sobre todo en iPhone. Aquí:
+   1. Se descarga index.html directo del servidor (sin caché). Si no llega
+      completo, NO se toca nada: con mala señal es mejor seguir con la versión
+      actual que quedarse con la pantalla en blanco.
+   2. Esa copia nueva reemplaza la guardada, para que la recarga la use.
+   3. Si hay un service worker nuevo, se instala y toma el control.
+   4. Se recarga la página. Los borradores y la cola de envío viven en el
+      almacenamiento del teléfono y no se pierden. */
+async function actualizarAhora(paso, forzar) {
+  if (navigator.onLine === false) throw new Error("No hay conexión. Conéctese a internet e intente de nuevo.");
+  const base = new URL("./", location.href).href;
+  paso("Buscando la última versión…");
+  let html;
+  try {
+    const r = await fetch(base + "index.html?v=" + Date.now(), { cache: "no-store" });
+    if (!r.ok) throw new Error("el servidor respondió HTTP " + r.status);
+    html = await r.text();
+  } catch (e) { throw new Error("No se pudo descargar la versión nueva: " + (e.message || "sin conexión")); }
+  if (html.indexOf("<!-- APP:FIN -->") === -1) throw new Error("La descarga llegó incompleta. Intente de nuevo con mejor señal.");
+  const m = html.match(/BUILD:\s*"([^"]+)"/);
+  const remota = m ? m[1] : "";
+
+  const reg = ("serviceWorker" in navigator) ? await navigator.serviceWorker.getRegistration().catch(() => null) : null;
+  if (reg) {
+    paso("Revisando el instalador…");
+    await reg.update().catch(() => {});
+    // Si se está instalando una versión nueva, se espera a que termine (hasta 25 s)
+    const nuevo = reg.installing;
+    if (nuevo) await new Promise(res => {
+      const listo = () => { if (nuevo.state === "installed" || nuevo.state === "activated" || nuevo.state === "redundant") res(); };
+      nuevo.addEventListener("statechange", listo); listo(); setTimeout(res, 25000);
+    });
+  }
+  const hayEspera = !!(reg && reg.waiting);
+  if (!forzar && !hayEspera && remota && remota === CONFIG.BUILD) return { alDia: true, version: remota };
+
+  paso("Instalando " + (remota || "la versión nueva") + "…");
+  if ("caches" in window) {
+    try {
+      for (const k of await caches.keys()) {
+        const c = await caches.open(k);
+        await c.put(base + "index.html", new Response(html, { headers: { "Content-Type": "text/html; charset=utf-8" } }));
+      }
+    } catch (e) { /* sin caché la recarga va directo a la red, que ya respondió */ }
+  }
+  if (hayEspera) {
+    window.__pidioActualizar = true;                     // el aviso de controllerchange recarga
+    reg.waiting.postMessage("actualizar");
+    await new Promise(res => setTimeout(res, 4000));     // Safari a veces no avisa el relevo
+  }
+  paso("Reiniciando la app…");
+  location.reload();
+  return { recargando: true, version: remota };
+}
+
 function Ajustes({ ingeniero, salir, esquema, faltantes, mapa, recargar, estadoProxy, ultimaRevision,
-  rol, verUsuarios, cambiarNip, renta }) {
+  rol, verUsuarios, cambiarNip, renta, pendientes }) {
+  const [act, setAct] = useState(null);       // { estado: "trabajando"|"aldia"|"error", texto }
+  const actualizar = async forzar => {
+    setAct({ estado: "trabajando", texto: "Buscando la última versión…" });
+    try {
+      const r = await actualizarAhora(t => setAct({ estado: "trabajando", texto: t }), forzar);
+      if (r && r.alDia) setAct({ estado: "aldia", texto: "Ya tiene la versión más reciente (" + r.version + ")." });
+    } catch (e) { setAct({ estado: "error", texto: e.message }); }
+  };
   const formularios = [{ def: FORMULARIOS.trabajo, esquema, mapa, faltantes }].concat(hayRenta() && renta ? [renta] : []);
   const [prueba, setPrueba] = useState(null);
   const [nips, setNips] = useState(null);
@@ -1877,12 +2012,26 @@ function Ajustes({ ingeniero, salir, esquema, faltantes, mapa, recargar, estadoP
 
     <div className="card">
       <div className="kv">
+        <div><b>Versión instalada:</b> {CONFIG.BUILD || "Rev.01"}</div>
+      </div>
+      <button className="btn primary block mt10" disabled={act && act.estado === "trabajando"}
+        onClick={() => actualizar(act && act.estado === "aldia")}>
+        {act && act.estado === "trabajando" ? <><span className="spin" /> {act.texto}</>
+          : act && act.estado === "aldia" ? "Recargar de todos modos" : "Actualizar a la última versión"}
+      </button>
+      {act && act.estado === "aldia" && <div className="note mt10">{act.texto}</div>}
+      {act && act.estado === "error" && <div className="note bad mt10">{act.texto}</div>}
+      {pendientes > 0 && (!act || act.estado !== "trabajando") && <div className="note mt10">
+        Tiene {pendientes} {pendientes === 1 ? "orden" : "órdenes"} en cola de envío. No se pierden al actualizar.</div>}
+    </div>
+
+    <div className="card">
+      <div className="kv">
         <div><b>Usuario:</b> {ingeniero}</div>
         <div><b>Rol:</b> {rol === "administrador" ? "Administrador"
           : rol === "visualizador" ? "Visualizador" : "Operador"}</div>
         <div><b>Formulario{hayRenta() ? " de trabajo" : ""}:</b> {CONFIG.FORM_ID}</div>
         {hayRenta() && <div><b>Formulario de renta:</b> {CONFIG.FORM_RENTA_ID}</div>}
-        <div><b>Versión de la app:</b> {CONFIG.BUILD || "Rev.01"}</div>
         <div><b>Proxy en uso:</b> …{String(CONFIG.PROXY_URL).slice(-18)}</div>
         <div><b>Estado del proxy:</b> {estadoProxy}</div>
         <div><b>Última revisión:</b> {ultimaRevision ? new Date(ultimaRevision).toLocaleString("es-MX") : "sin revisar"}</div>
@@ -2004,6 +2153,7 @@ function App() {
     : { def: FORMULARIOS.trabajo, esquema, mapa, faltantes }, [renta, esquema, mapa, faltantes]);
 
   const avisar = (msg, malo) => { setToast({ msg, malo }); setTimeout(() => setToast(null), 3600); };
+  Store.alAvisar = m => avisar(m, true);
 
   const refrescar = useCallback(async () => {
     const [d, o] = await Promise.all([Store.all("drafts"), Store.all("outbox")]);
@@ -2255,9 +2405,9 @@ function App() {
   }, [sesion, cargarUsuariosAdmin, cargarUsuariosPublicos]);
 
   const guardarBorrador = async (b, silencio) => {
-    await Store.put("drafts", b);
+    const g = (await Store.put("drafts", b)) || b;      // puede volver con las fotos como texto (Safari)
     if (!silencio) { await refrescar(); avisar("Borrador guardado"); }
-    else setBorradores(prev => { const o = prev.filter(x => x.id !== b.id); return [b, ...o]; });
+    else setBorradores(prev => { const o = prev.filter(x => x.id !== g.id); return [g, ...o]; });
   };
 
   const enviarUno = async (o, soloConfirmar) => {
@@ -2270,8 +2420,9 @@ function App() {
       await Store.put("outbox", o);
     }
     // Para solo preguntar si ya entró no hace falta volver a subir las fotos
-    const fotos = soloConfirmar ? [] : await Promise.all((o.valores.fotos || []).map(async f =>
-      ({ nombre: f.nombre, dataUrl: f.blob ? await aDataUrl(f.blob) : f.dataUrl })));
+    const fotos = soloConfirmar ? [] : (await Promise.all((o.valores.fotos || []).map(async f =>
+      ({ nombre: f.nombre, dataUrl: f.blob ? await aDataUrl(f.blob).catch(() => "") : f.dataUrl }))))
+      .filter(f => f.dataUrl);
     const campoFotos = F.mapa.fotos ? F.mapa.fotos.qid : null;
     const r = await Api.post({ action: "submit", form: t, answers: payload, fotos, campoFotos, cliente: o.id, folio: o.folio,
       asignacionId: o.asignacion ? o.asignacion.id : "", sesion, soloConfirmar: !!soloConfirmar });
@@ -2703,6 +2854,7 @@ function App() {
           pendientes={colaChat.length} noLeidos={noLeidosPorHilo} finalizar={finalizarHilo}
           ingenieros={(mapa.ingeniero && mapa.ingeniero.opciones) || INGENIEROS} reasignar={reasignarHilo} />
       : <Ajustes ingeniero={ingeniero} esquema={esquema} mapa={mapa} faltantes={faltantes} renta={renta}
+          pendientes={cola.length}
           estadoProxy={estadoProxy} ultimaRevision={ultimaRevision} recargar={() => leerEsquema(false)}
           rol={rol} verUsuarios={() => setTab("usuarios")} cambiarNip={cambiarMiNip}
           salir={async () => {
