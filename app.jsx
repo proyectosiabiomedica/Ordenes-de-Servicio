@@ -275,7 +275,9 @@ const SECCIONES = [
 ]},
 { id:"unidad", titulo:"Unidad médica", campos:[
   { k:"unidad",    et:"Unidad",    tipo:"texto", req:true, m:{ label:"UNIDAD:" } },
-  { k:"domicilio", et:"Domicilio", tipo:"texto", req:true, m:{ label:"DOMICILIO:" } },
+  // Rev.52: mismos cuatro renglones que en renta. En este formulario la pregunta
+  // de Jotform es de texto, así que se envía unido en una línea (ver direccionEnTexto).
+  { k:"domicilio", et:"Domicilio", tipo:"direccion", req:true, m:{ label:"DOMICILIO:" } },
   { k:"telefono",  et:"Teléfono",  tipo:"tel",   req:true, m:{ label:"TELÉFONO:" } },
   { k:"entidad",   et:"Entidad",   tipo:"select", req:true, opciones:ESTADOS, m:{ label:"ENTIDAD:" } },
   { k:"email",     et:"Email",     tipo:"email", req:true, m:{ label:"EMAIL" } },
@@ -384,7 +386,9 @@ const SECCIONES_RENTA = [
   { k:"registro",     et:"Registro",            tipo:"texto", m:{ label:"REGISTRO:" } },
 ]},
 { id:"r-cobro", titulo:"Tiempo, monto y accesorios", campos:[
-  { k:"tiempoTotal", et:"Tiempo total", tipo:"texto", m:{ label:"TIEMPO TOTAL:" } },
+  // Rev.52: se calcula solo, días entre la fecha de entrega y la de cancelación
+  { k:"tiempoTotal", et:"Tiempo total", tipo:"texto", calc:"dias", desde:"entregaFecha", hasta:"cancelFecha",
+    m:{ label:"TIEMPO TOTAL:" } },
   { k:"monto",       et:"Monto unitario sin IVA", tipo:"numero", m:{ prefijo:"MONTO UNITARIO" } },
   { k:"accesorios",  et:"Accesorios", tipo:"matriz", m:{ tipoQ:"control_matrix" },
     columnas:["Accesorio", "Piezas", "No. serie", "Observaciones"], maxFilas:6 },
@@ -490,6 +494,7 @@ function ordenDesdeAsignacion(a, ingeniero, mapa) {
     if (!k || k === "ingeniero" || val == null || String(val).trim() === "") return;
     const c = TODOS.find(x => x.k === k);
     if (k === "tipoServicio") v.tipoServicio = tiposDeServicio(val, a.tipo, mapa);
+    else if (c && c.tipo === "direccion") v[k] = aDireccion(String(val).trim());
     else if (c && ["texto", "tel", "email", "area", "select"].indexOf(c.tipo) > -1) v[k] = String(val).trim();
   });
   // Respaldo con las columnas de la asignación
@@ -549,8 +554,42 @@ function resolverMapa(preguntas, todos) {
 }
 
 /* Convierte el borrador a { qid: valor } listo para el proxy */
+/* Domicilio en cuatro renglones (Rev.52). Los borradores anteriores de la orden
+   de trabajo lo guardaban como un solo texto: se toma como "calle y número". */
+function aDireccion(v) {
+  if (v && typeof v === "object") return v;
+  return { calle: v ? String(v) : "", colonia: "", ciudad: "", cp: "" };
+}
+// "Av. Patriotismo 67, Col. San Juan, Benito Juárez, C.P. 03730"
+function direccionEnTexto(v) {
+  const d = aDireccion(v), t = x => String(x || "").trim();
+  const col = t(d.colonia).replace(/^col(onia)?\.?\s*/i, "");
+  return [t(d.calle), col && "Col. " + col, t(d.ciudad), t(d.cp) && "C.P. " + t(d.cp)].filter(Boolean).join(", ");
+}
+
+/* Tiempo total de la renta (Rev.52): días entre dos fechas AAAA-MM-DD.
+   Devuelve null si falta alguna o si la final es anterior a la inicial. */
+function diasEntre(desde, hasta) {
+  const re = /^(\d{4})-(\d{2})-(\d{2})$/, a = re.exec(desde || ""), b = re.exec(hasta || "");
+  if (!a || !b) return null;
+  const d = (Date.UTC(+b[1], b[2] - 1, +b[3]) - Date.UTC(+a[1], a[2] - 1, +a[3])) / 86400000;
+  return d < 0 ? null : Math.round(d);
+}
+const textoDias = n => n == null ? "" : n + (n === 1 ? " día" : " días");
+// Pone al día los campos calculados (por ahora solo el tiempo total de la renta)
+function conCalculados(valores, todos) {
+  let out = valores;
+  (todos || TODOS).forEach(c => {
+    if (c.calc !== "dias") return;
+    const t = textoDias(diasEntre(valores[c.desde], valores[c.hasta]));
+    if (valores[c.k] !== t) { if (out === valores) out = { ...valores }; out[c.k] = t; }
+  });
+  return out;
+}
+
 function construirPayload(valores, mapa, todos) {
   const out = {};
+  valores = conCalculados(valores, todos);
   (todos || TODOS).forEach(c => {
     const m = mapa[c.k]; if (!m) return;
     let v = valores[c.k];
@@ -565,7 +604,13 @@ function construirPayload(valores, mapa, todos) {
     if (c.tipo === "fecha") { if (!v) return; out[m.qid] = { tipo: "datetime", valor: { fecha: v, hora: "" } }; return; }
     if (c.tipo === "hora") { if (!v) return; out[m.qid] = { tipo: "hora", valor: v }; return; }
     if (c.tipo === "direccion") {
-      const d = { ...(v || {}) };
+      // Si en Jotform la pregunta no es de tipo Dirección, va unida en una línea
+      if (m.type && m.type !== "control_address") {
+        const t = direccionEnTexto(v);
+        if (t) out[m.qid] = { tipo: "texto", valor: t };
+        return;
+      }
+      const d = { ...aDireccion(v) };
       if (!d.estado && valores.entidad) d.estado = valores.entidad;    // el estado sale de "Entidad"
       if (!d.calle && !d.colonia && !d.ciudad && !d.cp) return;
       out[m.qid] = { tipo: "direccion", valor: d }; return;
@@ -603,7 +648,7 @@ function faltanRequeridos(valores, mapa, todos) {
     const exigido = c.req || (mapa && mapa[c.k] && mapa[c.k].obligatorio);
     if (!exigido) return false;
     if (c.tipo === "fotos") return !v || !v.length;
-    if (c.tipo === "direccion") return !v || !String(v.calle || "").trim();
+    if (c.tipo === "direccion") return !String(aDireccion(v).calle || "").trim();
     if (c.tipo === "matriz") return !v || !v.some(f => f.some(x => String(x || "").trim()));
     if (c.tipo === "checks") {
       if (!v || !v.length) return true;
@@ -710,6 +755,14 @@ function Etiqueta({ c, obligatorio }) {
 }
 
 function Campo({ c, valor, set, obligatorio, opciones, tipoJotform }) {
+  if (c.calc === "dias")
+    return <label className="f"><Etiqueta c={c} obligatorio={obligatorio} />
+      <input type="text" value={valor || ""} readOnly tabIndex={-1} className="calculado"
+        placeholder="Se calcula solo" />
+      <span className="ayuda-campo">{valor
+        ? "Días entre la fecha de entrega y la de cancelación."
+        : "Se calcula al capturar la fecha de entrega y la de cancelación (la de cancelación no puede ser anterior)."}</span></label>;
+
   if (c.tipo === "texto" || c.tipo === "tel" || c.tipo === "email")
     return <label className="f"><Etiqueta c={c} obligatorio={obligatorio} />
       <input type={c.tipo === "texto" ? "text" : c.tipo} value={valor || ""} onChange={e => set(e.target.value)}
@@ -754,7 +807,7 @@ function Campo({ c, valor, set, obligatorio, opciones, tipoJotform }) {
         : <span className="ayuda-campo">Así saldrá en el PDF: {montoConLetra(valor)}</span>)}</label>;
 
   if (c.tipo === "direccion") {
-    const d = valor || {};
+    const d = aDireccion(valor);
     const pon = (k, x) => set({ ...d, [k]: x });
     return <div className="f"><Etiqueta c={c} obligatorio={obligatorio} />
       <input type="text" placeholder="Calle y número" value={d.calle || ""} onChange={e => pon("calle", e.target.value)} autoComplete="off" />
@@ -947,7 +1000,7 @@ function Formulario({ borrador, guardar, enviar, cancelar, mapa, faltantes, def,
   // Si el nombre del usuario no está entre las opciones del formulario, la orden
   // será rechazada por Jotform: más vale avisarlo desde el primer paso.
   const opsIng = (mapa.ingeniero && mapa.ingeniero.opciones) || [];
-  const [v, setV] = useState(borrador.valores);
+  const [v, setV] = useState(() => conCalculados(borrador.valores, (def || FORMULARIOS.trabajo).todos));
   const [sec, setSec] = useState(borrador.seccion || 0);
   const [errs, setErrs] = useState([]);
   const timer = useRef(null);
@@ -958,7 +1011,7 @@ function Formulario({ borrador, guardar, enviar, cancelar, mapa, faltantes, def,
     const n = { ...prev, [k]: val };
     const c = CAMPOS.find(x => x.k === k);
     if (c && c.copiaA && (!prev[c.copiaA] || prev[c.copiaA] === prev[k])) n[c.copiaA] = val;
-    return n;
+    return conCalculados(n, CAMPOS);
   });
 
   useEffect(() => { // autoguardado
